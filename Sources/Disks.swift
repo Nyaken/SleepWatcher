@@ -35,21 +35,24 @@ func isRemountable(name: String?, isInternal: Bool?, isMountable: Bool?, path: S
     return isTarget(path: "/Volumes/\(name)", isInternal: isInternal, testPrefix: testPrefix)
 }
 
-// FileManager의 목록에는 방금 해제한 볼륨이 몇 ms 동안 남을 수 있어 커널에 직접 묻는다
-func isMountPoint(_ path: String) -> Bool {
-    var info = statfs()
-    guard statfs(path, &info) == 0 else { return false }
-    return withUnsafeBytes(of: &info.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } == path
+// FileManager의 목록은 마운트하거나 해제한 직후 몇 ms 동안 늦을 수 있어 커널에 직접 묻는다. 네트워크 볼륨은 뺀다
+func localMountPoints() -> [String] {
+    var list: UnsafeMutablePointer<statfs>?
+    let count = Int(getmntinfo_r_np(&list, MNT_NOWAIT))
+    guard count > 0, let list else { return [] }
+    defer { free(list) }
+    return UnsafeBufferPointer(start: list, count: count).filter { $0.f_flags & UInt32(MNT_LOCAL) != 0 }.map { entry in
+        withUnsafeBytes(of: entry.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
 }
 
 func targetVolumes() -> [Volume] {
     let prefix = ProcessInfo.processInfo.environment["SLEEPWATCHER_TEST_PREFIX"]
-    let keys: [URLResourceKey] = [.volumeIsInternalKey, .volumeNameKey, .volumeUUIDStringKey]
-    let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? []
-    return urls.compactMap { url in
-        let values = try? url.resourceValues(forKeys: Set(keys))
-        guard isTarget(path: url.path, isInternal: values?.volumeIsInternal, testPrefix: prefix),
-              isMountPoint(url.path) else { return nil }
+    let keys: Set<URLResourceKey> = [.volumeIsInternalKey, .volumeNameKey, .volumeUUIDStringKey]
+    return localMountPoints().compactMap { path in
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        let values = try? url.resourceValues(forKeys: keys)
+        guard isTarget(path: path, isInternal: values?.volumeIsInternal, testPrefix: prefix) else { return nil }
         return Volume(url: url, name: values?.volumeName ?? url.lastPathComponent, uuid: values?.volumeUUIDString)
     }
 }

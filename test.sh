@@ -41,6 +41,7 @@ diskutil partitionDisk "$device" GPT JHFS+ "${prefix}P" 50% JHFS+ "${prefix}Q" R
 sleepapp="$work/sleep/SleepWatcher.app/Contents"
 mkdir -p "$sleepapp/MacOS"
 cp Info.plist "$sleepapp/"
+cp -R Resources "$sleepapp/"
 { sed '$d' Sources/main.swift; cat Tests/Sleep.swift; } > "$work/sleep/main.swift"
 swiftc -warnings-as-errors -target arm64-apple-macosx13.0 Sources/Disks.swift Tests/Support.swift "$work/sleep/main.swift" -o "$sleepapp/MacOS/SleepWatcher"
 SLEEPWATCHER_TEST_PREFIX="/Volumes/$prefix" "$sleepapp/MacOS/SleepWatcher" "$work"

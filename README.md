@@ -26,7 +26,7 @@
 
 ## 설치
 
-1. [Releases](https://github.com/Nyaken/SleepWatcher/releases)에서 `SleepWatcher-1.0.2.zip`을 내려받아 압축을 풉니다.
+1. [Releases](https://github.com/Nyaken/SleepWatcher/releases)에서 `SleepWatcher-1.0.3.zip`을 내려받아 압축을 풉니다.
 2. `SleepWatcher.app`을 응용 프로그램 폴더로 옮겨 실행합니다.
 3. Apple 공증을 받지 않은 앱이라 처음에는 macOS가 실행을 막습니다. **시스템 설정 > 개인정보 보호 및 보안**에서 SleepWatcher 옆의 **그래도 열기**를 누릅니다. 한 번만 하면 됩니다.
 
@@ -64,7 +64,13 @@ Samsung_T5 다시 마운트      ← 다시 마운트할 디스크가 있을 때
 
 **언마운트 대기 시간**은 언마운트가 끝나기를 기다리는 최대 시간이며 기본값은 27초입니다. 먼저 끝나면 바로 잠듭니다. macOS가 30초까지만 기다려 주기 때문에 더 긴 값은 없습니다.
 
-문제가 생기면 아이콘의 달이 느낌표로 바뀌고, 메뉴 맨 위에 이유가 표시됩니다.
+메뉴바 아이콘은 상태에 따라 바뀝니다.
+
+| 아이콘 | 상태 |
+| --- | --- |
+| <img src="Resources/menubar-mounted.svg" width="24" alt="채워진 디스크"> 채워진 디스크 | 마운트된 외장 디스크가 있음 |
+| <img src="Resources/menubar.svg" width="24" alt="외곽선 디스크"> 외곽선 디스크 | 마운트된 외장 디스크가 없음 |
+| <img src="Resources/menubar-warning.svg" width="24" alt="느낌표와 디스크"> 느낌표 | 문제가 생김. 메뉴 맨 위에 이유가 나옴 |
 
 ## 알아둘 점
 

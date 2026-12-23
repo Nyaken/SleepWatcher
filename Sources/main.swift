@@ -75,8 +75,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DARegisterDiskDisappearedCallback(session, nil, { disk, context in
             guard let bsd = bsdName(disk) else { return }
             MainActor.assumeIsolated {
-                _ = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().attached.remove(bsd)
+                let app = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue()
+                app.attached.remove(bsd)
+                app.updateIcon()
             }
+        }, context)
+        // 어디서 마운트하고 내리든 볼륨 경로가 바뀌므로 그때 아이콘을 맞춘다
+        DARegisterDiskDescriptionChangedCallback(session, nil, [kDADiskDescriptionVolumePathKey] as CFArray, { _, _, context in
+            MainActor.assumeIsolated { Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().updateIcon() }
         }, context)
         DARegisterDiskMountApprovalCallback(session, nil, { disk, context in
             guard let id = volumeID(disk) else { return nil }
@@ -198,10 +204,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updateIcon() {
-        let normal = warnings.isEmpty
-        let image = Bundle.main.image(forResource: normal ? "menubar" : "menubar-warning")
+        let (name, description) = !warnings.isEmpty ? ("menubar-warning", "SleepWatcher 경고")
+            : targetVolumes().isEmpty ? ("menubar", "SleepWatcher, 마운트된 외장 디스크 없음")
+            : ("menubar-mounted", "SleepWatcher, 외장 디스크 마운트됨")
+        let image = Bundle.main.image(forResource: name)
         image?.isTemplate = true
-        image?.accessibilityDescription = normal ? "SleepWatcher" : "SleepWatcher 경고"
+        image?.accessibilityDescription = description
         statusItem?.button?.image = image
     }
 
@@ -248,7 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mounted = targetVolumes()  // 같은 디스크의 다른 볼륨도 함께 내려간다
         Task {
             let failures = await eject(volumes)
-            dropPending(mounted.filter { !isMountPoint($0.url.path) })
+            let left = localMountPoints()
+            dropPending(mounted.filter { !left.contains($0.url.path) })
             if !failures.isEmpty { showAlert("추출하지 못했습니다", failures.joined(separator: "\n")) }
         }
     }

@@ -338,6 +338,30 @@ let initialNames = MainActor.assumeIsolated {
     return all
 }
 
+// 메뉴를 열지 않아도 앱 밖에서 일어난 변화가 아이콘에 반영되는지 본다
+@MainActor
+func testIcon() async {
+    let all = targetVolumes()
+    let mounted = "SleepWatcher, 외장 디스크 마운트됨"
+    let empty = "SleepWatcher, 마운트된 외장 디스크 없음"
+    func icon() -> String? { delegate.statusItem.button?.image?.accessibilityDescription }
+    delegate.warnings = []
+    check(icon() == mounted, "아이콘: 마운트된 디스크 있음 \(icon() ?? "없음")")
+    for volume in all.dropLast() { await shell("diskutil unmount \"$0\"", volume.url.path) }
+    check(icon() == mounted, "아이콘: 하나라도 남아 있으면 그대로")
+    await shell("diskutil unmount \"$0\"", all.last!.url.path)
+    let cleared = await wait(5) { icon() == empty }
+    check(cleared, "아이콘: 밖에서 모두 내리면 없음으로 바뀜 \(icon() ?? "없음")")
+    await shell("diskutil mount \"$0\"", all[0].uuid!)
+    let filled = await wait(5) { icon() == mounted }
+    check(filled, "아이콘: 밖에서 마운트하면 있음으로 바뀜 \(icon() ?? "없음")")
+    delegate.warnings = ["시험"]
+    check(icon() == "SleepWatcher 경고", "아이콘: 경고가 우선")
+    delegate.warnings = []
+    for volume in all.dropFirst() { _ = await remount(uuid: volume.uuid!) }
+    check(names() == all.map(\.name).sorted(), "아이콘 시험 뒤 복구 \(names())")
+}
+
 Task { @MainActor in
     // applicationDidFinishLaunching이 끝나기를 기다린다
     _ = await wait(10) { delegate.statusItem != nil }
@@ -351,6 +375,7 @@ Task { @MainActor in
     await testBusyManualUnmount()
     await testUnmountDuringRemount()
     await testEject()
+    await testIcon()
     print(failedCount == 0 ? "잠자기 시험 통과" : "잠자기 시험 실패 \(failedCount)건")
     exit(failedCount == 0 ? 0 : 1)
 }
