@@ -18,7 +18,7 @@ func waitSeconds() -> Int {
     return waitChoices.contains(saved) ? saved : 27
 }
 
-let logger = Logger(subsystem: "com.local.SleepWatcher", category: "power")
+let logger = Logger(subsystem: "com.moabom-lab.SleepWatcher", category: "power")
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!

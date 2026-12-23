@@ -65,7 +65,7 @@ Samsung_T5 추출
 ## 동작 기록 보기
 
 ```sh
-/usr/bin/log show --last 1h --predicate 'subsystem == "com.local.SleepWatcher"'
+/usr/bin/log show --last 1h --predicate 'subsystem == "com.moabom-lab.SleepWatcher"'
 ```
 
 `언마운트 대상 1, 실패 0`처럼 나오면 정상입니다.

@@ -9,7 +9,7 @@
         <string>ko</string>
     </array>
     <key>CFBundleIdentifier</key>
-    <string>com.local.SleepWatcher</string>
+    <string>com.moabom-lab.SleepWatcher</string>
     <key>CFBundleName</key>
     <string>SleepWatcher</string>
     <key>CFBundleExecutable</key>
