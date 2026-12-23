@@ -26,7 +26,7 @@
 
 ## 설치
 
-1. [Releases](https://github.com/Nyaken/SleepWatcher/releases)에서 `SleepWatcher-1.0.3.zip`을 내려받아 압축을 풉니다.
+1. [Releases](https://github.com/Nyaken/SleepWatcher/releases)에서 `SleepWatcher-1.0.4.zip`을 내려받아 압축을 풉니다.
 2. `SleepWatcher.app`을 응용 프로그램 폴더로 옮겨 실행합니다.
 3. Apple 공증을 받지 않은 앱이라 처음에는 macOS가 실행을 막습니다. **시스템 설정 > 개인정보 보호 및 보안**에서 SleepWatcher 옆의 **그래도 열기**를 누릅니다. 한 번만 하면 됩니다.
 
@@ -71,6 +71,8 @@ Samsung_T5 다시 마운트      ← 다시 마운트할 디스크가 있을 때
 | <img src="Resources/menubar-mounted.svg" width="24" alt="채워진 디스크"> 채워진 디스크 | 마운트된 외장 디스크가 있음 |
 | <img src="Resources/menubar.svg" width="24" alt="외곽선 디스크"> 외곽선 디스크 | 마운트된 외장 디스크가 없음 |
 | <img src="Resources/menubar-warning.svg" width="24" alt="느낌표와 디스크"> 느낌표 | 문제가 생김. 메뉴 맨 위에 이유가 나옴 |
+
+추출이나 언마운트를 누르면 아이콘 옆에 **추출 중…**이 나타납니다. 이 글자가 보이는 동안에는 디스크를 뽑지 마세요. 디스크에 따라 몇 초 넘게 걸릴 수 있습니다. 끝나면 **뽑아도 됩니다**로 바뀌었다가 잠시 뒤 사라집니다. 알림을 허용하면 완료 알림도 함께 뜹니다.
 
 ## 알아둘 점
 

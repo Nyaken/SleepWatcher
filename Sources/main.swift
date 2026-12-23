@@ -3,6 +3,7 @@ import DiskArbitration
 import IOKit.pwr_mgt
 import os
 import ServiceManagement
+import UserNotifications
 
 // IOKit의 kIOMessage 매크로는 Swift로 가져와지지 않는다
 let messageCanSystemSleep: UInt32 = 0xE000_0270
@@ -20,7 +21,7 @@ func waitSeconds() -> Int {
 
 let logger = Logger(subsystem: "com.moabom-lab.SleepWatcher", category: "power")
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     var statusItem: NSStatusItem!
     var rootPort: io_connect_t = 0
     var pending: [String: String] = [:]  // 볼륨 UUID -> 이름
@@ -28,11 +29,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var heldUnmounted: Set<String> = []  // 잠들 때 이미 언마운트돼 있던 볼륨(volumeID). 잠든 동안 마운트를 막는다
     var warnings: [String] = [] { didSet { updateIcon() } }
     var remountTask: Task<Void, Never>?
+    // 메뉴에서 시작한 작업. 메뉴는 누르면 닫히므로 아이콘 옆 글자로 알린다
+    var unmounting: String? { didSet { updateIcon() } }  // 누른 메뉴 항목의 제목
+    var remounting: Set<String> = [] { didSet { updateIcon() } }  // volumeID
+    var justRemoved: [Volume] = [] { didSet { updateIcon() } }  // "뽑아도 됩니다"를 보여 줄 볼륨
+    var clearJustRemoved: Task<Void, Never>?
     var asleep = false
+    // 시험 중에는 권한 요청과 실제 알림을 띄우지 않는다
+    let notifications = ProcessInfo.processInfo.environment["SLEEPWATCHER_TEST_PREFIX"] == nil ? UNUserNotificationCenter.current() : nil
+    lazy var notifySafeToRemove: ([Volume]) -> Void = postSafeToRemove
     var diskSession: DASession?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.imagePosition = .imageLeading
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
@@ -40,6 +50,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
         registerForPower()
         watchDisks()
+        notifications?.delegate = self
+        notifications?.requestAuthorization(options: [.alert, .sound]) { @Sendable granted, error in
+            logger.notice("알림 허용 \(granted), 오류 \(error?.localizedDescription ?? "없음", privacy: .public)")
+        }
+    }
+
+    // 앱이 앞에 있을 때도 배너를 띄운다
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    func postSafeToRemove(_ volumes: [Volume]) {
+        for volume in volumes {
+            let content = UNMutableNotificationContent()
+            content.title = volume.name
+            content.body = "이제 디스크를 뽑아도 됩니다"
+            content.sound = .default
+            notifications?.add(UNNotificationRequest(identifier: volume.notificationID, content: content, trigger: nil)) { @Sendable error in
+                if let error { logger.error("알림 실패 \(error.localizedDescription, privacy: .public)") }
+            }
+        }
+    }
+
+    func volumesChanged() {
+        updateIcon()
+        // 다시 마운트된 디스크의 "뽑아도 됩니다"가 알림 센터에 남지 않게 한다
+        notifications?.removeDeliveredNotifications(withIdentifiers: targetVolumes().map(\.notificationID))
+    }
+
+    // 실패가 있으면 같은 디스크의 다른 볼륨이 아직 마운트돼 있을 수 있어 뽑아도 된다고 하지 않는다
+    func endUnmounting(_ volumes: [Volume], failed: Bool) {
+        unmounting = nil
+        guard !failed else { return }
+        notifySafeToRemove(volumes)
+        justRemoved = volumes
+        clearJustRemoved?.cancel()
+        clearJustRemoved = Task {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            if !Task.isCancelled { justRemoved = [] }
+        }
     }
 
     func registerForPower() {
@@ -82,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }, context)
         // 어디서 마운트하고 내리든 볼륨 경로가 바뀌므로 그때 아이콘을 맞춘다
         DARegisterDiskDescriptionChangedCallback(session, nil, [kDADiskDescriptionVolumePathKey] as CFArray, { _, _, context in
-            MainActor.assumeIsolated { Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().updateIcon() }
+            MainActor.assumeIsolated { Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().volumesChanged() }
         }, context)
         DARegisterDiskMountApprovalCallback(session, nil, { disk, context in
             guard let id = volumeID(disk) else { return nil }
@@ -173,8 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 장치는 연결된 채로 두고 내린다. 사용자가 고른 것이라 깨어나도 다시 마운트하지 않는다
     func unmountByUser(_ done: @escaping ([String]) -> Void) {
         let volumes = targetVolumes()
+        unmounting = "모두 언마운트"
         unmountAll(volumes, timeout: TimeInterval(waitSeconds())) { failures in
             self.dropPending(volumes)
+            self.endUnmounting(volumes, failed: !failures.isEmpty)
             done(failures)
         }
     }
@@ -211,13 +264,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         image?.isTemplate = true
         image?.accessibilityDescription = description
         statusItem?.button?.image = image
+        statusItem?.button?.title = statusText()
+        statusItem?.button?.toolTip = description
+    }
+
+    func progressText(_ title: String) -> String { title.hasSuffix("추출") ? "추출 중…" : "언마운트 중…" }
+
+    func statusText() -> String {
+        if let unmounting { return " " + progressText(unmounting) }
+        if !remounting.isEmpty { return " 마운트 중…" }
+        // 그사이 다시 마운트됐으면 뽑아도 된다고 하지 않는다
+        guard !justRemoved.isEmpty, Set(localMountPoints()).isDisjoint(with: justRemoved.map(\.url.path)) else { return "" }
+        // 다른 디스크가 아직 마운트돼 있으면 어느 것을 뽑아도 되는지 밝힌다
+        return targetVolumes().isEmpty ? " 뽑아도 됩니다" : " \(justRemoved.map(\.name).joined(separator: ", ")) 뽑아도 됩니다"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         @discardableResult
         func add(_ title: String, _ action: Selector?) -> NSMenuItem {
-            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            let progress = title == unmounting ? " (\(progressText(title)))" : ""
+            let item = menu.addItem(withTitle: title + progress, action: action, keyEquivalent: "")
             item.target = self
             item.isEnabled = action != nil
             return item
@@ -225,14 +292,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for warning in warnings { add(warning, nil) }
         if !warnings.isEmpty { menu.addItem(.separator()) }
 
+        if unmounting != nil {
+            add("아직 디스크를 뽑지 마세요", nil)
+            menu.addItem(.separator())
+        }
         let volumes = targetVolumes()
         let detached = remountable()
+        let locked = volumes.isEmpty || unmounting != nil
         if volumes.isEmpty && detached.isEmpty { add("연결된 외장 디스크 없음", nil) }
-        for volume in volumes { add("\(volume.name) 추출", #selector(ejectOne)).representedObject = volume }
-        add("모두 추출", volumes.isEmpty ? nil : #selector(ejectEverything))
-        add("모두 언마운트", volumes.isEmpty ? nil : #selector(unmountEverything))
+        for volume in volumes { add("\(volume.name) 추출", locked ? nil : #selector(ejectOne)).representedObject = volume }
+        add("모두 추출", locked ? nil : #selector(ejectEverything))
+        add("모두 언마운트", locked ? nil : #selector(unmountEverything))
         menu.addItem(.separator())
-        for entry in detached { add("\(entry.name) 다시 마운트", #selector(remountOne)).representedObject = entry }
+        for entry in detached {
+            let working = remounting.contains(entry.id)
+            add("\(entry.name) 다시 마운트\(working ? "하는 중…" : "")", working || unmounting != nil ? nil : #selector(remountOne)).representedObject = entry
+        }
         if !detached.isEmpty { menu.addItem(.separator()) }
         let waitMenu = NSMenu()
         for seconds in waitChoices {
@@ -247,17 +322,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func ejectOne(_ item: NSMenuItem) {
-        if let volume = item.representedObject as? Volume { ejectAndReport([volume]) }
+        if let volume = item.representedObject as? Volume { ejectAndReport([volume], item.title) }
     }
 
-    @objc func ejectEverything() { ejectAndReport(targetVolumes()) }
+    @objc func ejectEverything() { ejectAndReport(targetVolumes(), "모두 추출") }
 
-    func ejectAndReport(_ volumes: [Volume]) {
+    func ejectAndReport(_ volumes: [Volume], _ title: String) {
         let mounted = targetVolumes()  // 같은 디스크의 다른 볼륨도 함께 내려간다
+        unmounting = title
         Task {
             let failures = await eject(volumes)
             let left = localMountPoints()
-            dropPending(mounted.filter { !left.contains($0.url.path) })
+            let gone = mounted.filter { !left.contains($0.url.path) }
+            dropPending(gone)
+            endUnmounting(failures.isEmpty ? gone : volumes, failed: !failures.isEmpty)
             if !failures.isEmpty { showAlert("추출하지 못했습니다", failures.joined(separator: "\n")) }
         }
     }
@@ -270,9 +348,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func remountOne(_ item: NSMenuItem) {
         guard let entry = item.representedObject as? (id: String, name: String) else { return }
+        remounting.insert(entry.id)
         Task {
             // diskutil은 UUID와 BSD 이름을 모두 받는다
-            if !(await remount(uuid: entry.id)) { showAlert("다시 마운트하지 못했습니다", "\(entry.name): 잠겨 있거나 손상된 디스크일 수 있습니다") }
+            let mounted = await remount(uuid: entry.id)
+            remounting.remove(entry.id)
+            if !mounted { showAlert("다시 마운트하지 못했습니다", "\(entry.name): 잠겨 있거나 손상된 디스크일 수 있습니다") }
         }
     }
 

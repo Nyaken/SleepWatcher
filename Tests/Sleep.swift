@@ -167,6 +167,13 @@ func listed() -> [String] {
     return menuItems().map(\.title).filter { $0.hasSuffix(suffix) }.map { String($0.dropLast(suffix.count)) }
 }
 
+// 뽑아도 된다고 알린 볼륨
+var notified: [String] = []
+
+// 메뉴에서 시작한 작업이 모두 끝났는지
+@MainActor
+func idle() -> Bool { delegate.unmounting == nil && delegate.remounting.isEmpty }
+
 @MainActor
 func click(_ title: String) {
     guard let item = menuItems().first(where: { $0.title == title }), item.isEnabled, let action = item.action else {
@@ -186,7 +193,7 @@ func unmountByUser() async -> [String] {
 @MainActor
 func remountFromMenu(_ expected: [String]) async -> Bool {
     for name in listed() { click("\(name) 다시 마운트") }
-    return await wait(60) { names() == expected }
+    return await wait(60) { names() == expected && idle() }
 }
 
 @MainActor
@@ -215,7 +222,7 @@ func testManualUnmount() async {
     let xImage = "\(work)/\(x).dmg"
 
     click("모두 언마운트")
-    let done = await wait(30) { listed() == all }
+    let done = await wait(30) { listed() == all && idle() }
     check(done && names().isEmpty && attachedImages() == images,
           "모두 언마운트: 장치는 연결된 채 다시 마운트 목록에 나옴 \(listed())")
     let titles = menuItems().map(\.title)
@@ -223,7 +230,7 @@ func testManualUnmount() async {
     check(!titles.contains("연결된 외장 디스크 없음") && disabled == 2, "모두 언마운트 뒤 메뉴 \(titles)")
 
     click("\(q) 다시 마운트")
-    let back = await wait(30) { names() == [q] }
+    let back = await wait(30) { names() == [q] && idle() }
     check(back && listed() == all.filter { $0 != q }, "다시 마운트: 돌아오고 목록에서 빠짐 \(names()) \(listed())")
 
     await shell("hdiutil detach \"$(\(findDevice))\"", xImage)
@@ -236,7 +243,7 @@ func testManualUnmount() async {
     let failures = await unmountByUser()
     check(failures.isEmpty && listed() == all, "언마운트 직후에도 목록이 맞음 \(failures) \(listed())")
     click("\(q) 다시 마운트")
-    _ = await wait(30) { names() == [q] }
+    _ = await wait(30) { names() == [q] && idle() }
     power(messageSystemWillSleep)
     let asleep = await wait(30) { names().isEmpty }
     check(asleep && delegate.pending.count == 1, "잠자기: 직접 언마운트한 볼륨은 pending에 없음 \(delegate.pending.count)")
@@ -273,7 +280,9 @@ func testBusyManualUnmount() async {
     holder.standardOutput = FileHandle.nullDevice
     try! holder.run()
     try? await Task.sleep(nanoseconds: 1_000_000_000)
+    notified = []
     let failures = await unmountByUser()
+    check(notified.isEmpty, "사용 중: 실패하면 뽑아도 된다고 알리지 않음 \(notified)")
     check(failures.count == 1 && failures[0].contains("PID \(holder.processIdentifier)") && names() == [a.name],
           "사용 중: 강제하지 않고 실패 보고 \(failures) \(names())")
     check(listed() == all.filter { $0 != a.name }, "사용 중: 마운트된 볼륨은 목록에 없음 \(listed())")
@@ -292,7 +301,7 @@ func testEject() async {
     delegate.pending = Dictionary(uniqueKeysWithValues: volumes.map { ($0.uuid!, $0.name) })
     let kept = Set(volumes.map { $0.uuid! }).subtracting([x.uuid!])
     click("\(x.name) 추출")
-    let ejected = await wait(30) { attachedImages() == images - 1 && Set(delegate.pending.keys) == kept }
+    let ejected = await wait(30) { attachedImages() == images - 1 && Set(delegate.pending.keys) == kept && idle() }
     check(ejected, "추출: 내려간 볼륨만 pending에서 뺌 \(delegate.pending.values)")
     check(listed().isEmpty, "추출: 분리된 디스크는 목록에 없음 \(listed())")
     delegate.pending = [:]
@@ -362,9 +371,49 @@ func testIcon() async {
     check(names() == all.map(\.name).sorted(), "아이콘 시험 뒤 복구 \(names())")
 }
 
+// 언마운트가 끝나기 전에 뽑아도 되는 것처럼 보이지 않아야 한다
+@MainActor
+func testWorking() async {
+    let all = names()
+    func text() -> String { delegate.statusItem.button!.title }
+    func enabled() -> [String] { menuItems().filter { $0.isEnabled && ($0.title.contains("추출") || $0.title.contains("마운트")) && $0.submenu == nil }.map(\.title) }
+    delegate.justRemoved = []
+    check(text().isEmpty, "작업 중: 평소에는 글자 없음")
+
+    notified = []
+    click("모두 언마운트")
+    check(notified.isEmpty && text() == " 언마운트 중…", "작업 중: 누르는 즉시 아이콘 옆에 표시")
+    check(menuItems()[0].title == "아직 디스크를 뽑지 마세요" && menuItems().contains { $0.title == "모두 언마운트 (언마운트 중…)" } && enabled().isEmpty,
+          "작업 중: 메뉴에도 표시하고 버튼을 잠금 \(enabled())")
+    let done = await wait(30) { idle() }
+    check(done && names().isEmpty && text() == " 뽑아도 됩니다" && notified.sorted() == all, "작업 중: 끝나면 뽑아도 된다고 알림 \(text()) \(notified)")
+    check(!menuItems().contains { $0.title.contains(" 중…") }, "작업 중: 끝나면 메뉴도 원래대로")
+
+    click("\(all[0]) 다시 마운트")
+    check(text() == " 마운트 중…" && !enabled().contains("\(all[0]) 다시 마운트") && enabled().contains("\(all[1]) 다시 마운트"),
+          "작업 중: 다시 마운트하는 디스크만 잠금 \(enabled())")
+    let back = await wait(30) { names() == [all[0]] && idle() }
+    check(back && text().isEmpty, "작업 중: 다시 마운트되면 뽑아도 된다는 글자가 사라짐 \(text())")
+
+    click("\(all[1]) 다시 마운트")
+    _ = await wait(30) { names() == [all[0], all[1]] && idle() }
+    notified = []
+    click("\(all[0]) 추출")
+    check(text() == " 추출 중…" && enabled().isEmpty, "작업 중: 추출도 누르는 즉시 표시")
+    let ejected = await wait(30) { idle() }
+    check(ejected && notified == [all[0]] && text() == " \(all[0]) 뽑아도 됩니다", "작업 중: 다른 디스크가 남아 있으면 이름을 밝힘 \(text())")
+    let cleared = await wait(12) { text().isEmpty }
+    check(cleared, "작업 중: 잠시 뒤 글자가 사라짐")
+    await shell("hdiutil attach -nobrowse -mount optional \"$0\"", "\(work)/\(all[0]).dmg")
+    _ = await wait(30) { names().contains(all[0]) }
+    let restored = await remountFromMenu(all)
+    check(restored, "작업 중 시험 뒤 복구 \(names())")
+}
+
 Task { @MainActor in
     // applicationDidFinishLaunching이 끝나기를 기다린다
     _ = await wait(10) { delegate.statusItem != nil }
+    delegate.notifySafeToRemove = { notified += $0.map(\.name) }
     testWaitSeconds()
     await testListedAtLaunch(initialNames)
     await testAsleepMounts()
@@ -376,6 +425,7 @@ Task { @MainActor in
     await testUnmountDuringRemount()
     await testEject()
     await testIcon()
+    await testWorking()
     print(failedCount == 0 ? "잠자기 시험 통과" : "잠자기 시험 실패 \(failedCount)건")
     exit(failedCount == 0 ? 0 : 1)
 }

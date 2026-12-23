@@ -7,6 +7,7 @@ struct Volume {
     let url: URL
     let name: String
     let uuid: String?
+    var notificationID: String { uuid ?? name }
 }
 
 func isTarget(path: String, isInternal: Bool?, testPrefix: String?) -> Bool {
