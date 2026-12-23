@@ -22,11 +22,16 @@
 
 - Apple Silicon Mac
 - macOS 13 이상 (실제로 확인한 버전은 macOS 27입니다)
-- Xcode Command Line Tools (`xcode-select --install`)
 
 ## 설치
 
-배포용 바이너리는 없으므로 직접 빌드합니다.
+1. [Releases](https://github.com/Nyaken/SleepWatcher/releases)에서 `SleepWatcher-1.0.zip`을 내려받아 압축을 풉니다.
+2. `SleepWatcher.app`을 응용 프로그램 폴더로 옮겨 실행합니다.
+3. Apple 공증을 받지 않은 앱이라 처음에는 macOS가 실행을 막습니다. **시스템 설정 > 개인정보 보호 및 보안**에서 SleepWatcher 옆의 **그래도 열기**를 누릅니다. 한 번만 하면 됩니다.
+
+### 직접 빌드하기
+
+Xcode Command Line Tools가 필요합니다(`xcode-select --install`).
 
 ```sh
 git clone https://github.com/Nyaken/SleepWatcher.git
@@ -35,6 +40,8 @@ cd SleepWatcher
 cp -R build/SleepWatcher.app /Applications/
 open /Applications/SleepWatcher.app
 ```
+
+### 로그인할 때 자동으로 켜기
 
 메뉴에서 **로그인 시 자동 실행**을 켜 두면 재시동한 뒤에도 계속 동작합니다.
 
