@@ -1,4 +1,5 @@
 import Foundation
+import DiskArbitration
 import Darwin.libproc
 
 struct Volume {
@@ -33,6 +34,13 @@ func targetVolumes() -> [Volume] {
               isMountPoint(url.path) else { return nil }
         return Volume(url: url, name: values?.volumeName ?? url.lastPathComponent, uuid: values?.volumeUUIDString)
     }
+}
+
+// UUID가 없으면 BSD 이름으로 구분한다. 분리된 장치의 disk는 nil
+func volumeID(_ disk: DADisk) -> String? {
+    guard let description = DADiskCopyDescription(disk) as? [CFString: Any] else { return nil }
+    if let uuid = description[kDADiskDescriptionVolumeUUIDKey] { return CFUUIDCreateString(nil, (uuid as! CFUUID)) as String }
+    return DADiskGetBSDName(disk).map { String(cString: $0) }
 }
 
 func failureMessage(_ name: String, _ error: Error) -> String {

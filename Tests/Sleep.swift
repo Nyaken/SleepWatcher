@@ -10,9 +10,14 @@ let work = CommandLine.arguments[1]
 @MainActor
 func power(_ message: UInt32) { delegate.handlePower(message, 0) }
 
+// 인자($0)로 받은 이미지의 장치
+let findDevice = """
+    hdiutil info | awk -v image="$0" '/^image-path/ { m = index($0, image) > 0 } m && /^\\/dev\\/disk[0-9]+[ \\t]/ { print $1; exit }'
+    """
+
 // 인자($0)로 받은 이미지를 뺐다가 다시 연결한다. USB 디스크가 다시 잡힌 상황
 let replug = """
-    device=$(hdiutil info | awk -v image="$0" '/^image-path/ { m = index($0, image) > 0 } m && /^\\/dev\\/disk[0-9]+[ \\t]/ { print $1; exit }')
+    device=$(\(findDevice))
     hdiutil detach "$device" && hdiutil attach -nobrowse -mount optional "$0"
     """
 
@@ -92,6 +97,171 @@ func testSlowRemount() async {
     check(exited && names() == all, "느린 재마운트: 이전 diskutil이 끝난 뒤에도 마운트 유지 \(names())")
 }
 
+@MainActor
+func menuItems() -> [NSMenuItem] {
+    let menu = NSMenu()
+    delegate.menuNeedsUpdate(menu)
+    return menu.items
+}
+
+// 메뉴의 "다시 마운트" 항목에 나온 볼륨 이름
+@MainActor
+func listed() -> [String] {
+    let suffix = " 다시 마운트"
+    return menuItems().map(\.title).filter { $0.hasSuffix(suffix) }.map { String($0.dropLast(suffix.count)) }
+}
+
+@MainActor
+func click(_ title: String) {
+    guard let item = menuItems().first(where: { $0.title == title }), item.isEnabled, let action = item.action else {
+        return check(false, "메뉴: 누를 수 있는 '\(title)' 항목이 없음")
+    }
+    NSApp.sendAction(action, to: item.target, from: item)
+}
+
+// 실패 알림 창을 띄우지 않고 "모두 언마운트"를 실행한다
+@MainActor
+func unmountByUser() async -> [String] {
+    await withCheckedContinuation { continuation in
+        delegate.unmountByUser { continuation.resume(returning: $0) }
+    }
+}
+
+@MainActor
+func remountFromMenu(_ expected: [String]) async -> Bool {
+    for name in listed() { click("\(name) 다시 마운트") }
+    return await wait(60) { names() == expected }
+}
+
+@MainActor
+func device(of image: String) -> String {
+    output("/bin/sh", ["-c", findDevice, image]).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+// 빈 이미지로 원래 장치 번호를 차지해 두고 다시 연결해, BSD 이름이 바뀐 상황을 만든다
+let replugRenamed = """
+    device=$(\(findDevice))
+    hdiutil detach "$device" || exit 1
+    filler="${0%/*}/filler.dmg"
+    hdiutil create -quiet -size 2m -layout NONE "$filler"
+    taken=$(hdiutil attach -nomount "$filler" | awk 'NR == 1 { print $1 }')
+    hdiutil attach -nobrowse -mount optional "$0"
+    hdiutil detach "$taken"
+    """
+
+@MainActor
+func testManualUnmount() async {
+    let all = names()
+    let images = attachedImages()
+    let q = all.first { $0.hasSuffix("Q") }!
+    let x = all.first { $0.hasSuffix("X") }!
+    let a = targetVolumes().first { $0.name.hasSuffix("A") }!
+    let xImage = "\(work)/\(x).dmg"
+
+    click("모두 언마운트")
+    let done = await wait(30) { listed() == all }
+    check(done && names().isEmpty && attachedImages() == images,
+          "모두 언마운트: 장치는 연결된 채 다시 마운트 목록에 나옴 \(listed())")
+    let titles = menuItems().map(\.title)
+    let disabled = menuItems().filter { ["모두 추출", "모두 언마운트"].contains($0.title) && !$0.isEnabled }.count
+    check(!titles.contains("연결된 외장 디스크 없음") && disabled == 2, "모두 언마운트 뒤 메뉴 \(titles)")
+
+    click("\(q) 다시 마운트")
+    let back = await wait(30) { names() == [q] }
+    check(back && listed() == all.filter { $0 != q }, "다시 마운트: 돌아오고 목록에서 빠짐 \(names()) \(listed())")
+
+    await shell("hdiutil detach \"$(\(findDevice))\"", xImage)
+    check(attachedImages() == images - 1 && listed() == all.filter { $0 != q && $0 != x }, "분리된 디스크는 목록에 없음 \(listed())")
+    await shell("hdiutil attach -nobrowse -mount optional \"$0\"", xImage)
+    let automounted = await wait(30) { names().contains(x) }
+    check(automounted && !listed().contains(x), "깨어 있는 동안: 다시 연결한 디스크는 그대로 마운트됨")
+
+    // q만 마운트된 채, 나머지는 직접 언마운트한 상태로 잠든다
+    let failures = await unmountByUser()
+    check(failures.isEmpty && listed() == all, "언마운트 직후에도 목록이 맞음 \(failures) \(listed())")
+    click("\(q) 다시 마운트")
+    _ = await wait(30) { names() == [q] }
+    power(messageSystemWillSleep)
+    let asleep = await wait(30) { names().isEmpty }
+    check(asleep && delegate.pending.count == 1, "잠자기: 직접 언마운트한 볼륨은 pending에 없음 \(delegate.pending.count)")
+    let refused = await remount(uuid: a.uuid!)
+    check(!refused && !names().contains(a.name), "잠든 동안: 직접 언마운트한 볼륨의 마운트 거부")
+    let before = device(of: xImage)
+    await shell(replugRenamed, xImage)
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    let after = device(of: xImage)
+    check(attachedImages() == images && before != after && !names().contains(x),
+          "잠든 동안: 다른 BSD 이름으로 다시 연결돼도 자동 마운트 거부 \(before) -> \(after)")
+    power(messageSystemHasPoweredOn)
+    let woke = await wait(30) { names() == [q] && delegate.pending.isEmpty }
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    check(woke && names() == [q] && delegate.warnings.isEmpty, "깨어남: 직접 언마운트한 볼륨은 그대로 \(names()) \(delegate.warnings)")
+    check(listed() == all.filter { $0 != q }, "깨어남: 다시 연결됐던 디스크도 목록에 있음 \(listed())")
+    await shell("hdiutil detach \"$(\(findDevice))\"", xImage)
+    check(attachedImages() == images - 1 && !listed().contains(x), "BSD 이름이 바뀐 디스크도 분리하면 목록에서 빠짐 \(listed())")
+    await shell("hdiutil attach -nobrowse -mount optional \"$0\"", xImage)
+    _ = await wait(30) { names().contains(x) }
+    let restored = await remountFromMenu(all)
+    check(restored && listed().isEmpty, "다시 마운트: 모두 복구 \(names()) \(listed())")
+}
+
+@MainActor
+func testBusyManualUnmount() async {
+    let all = names()
+    let a = targetVolumes().first { $0.name.hasSuffix("A") }!
+    let file = a.url.appendingPathComponent("busy.txt")
+    try! Data("x".utf8).write(to: file)
+    let holder = Process()
+    holder.executableURL = URL(fileURLWithPath: "/usr/bin/tail")
+    holder.arguments = ["-f", file.path]
+    holder.standardOutput = FileHandle.nullDevice
+    try! holder.run()
+    try? await Task.sleep(nanoseconds: 1_000_000_000)
+    let failures = await unmountByUser()
+    check(failures.count == 1 && failures[0].contains("PID \(holder.processIdentifier)") && names() == [a.name],
+          "사용 중: 강제하지 않고 실패 보고 \(failures) \(names())")
+    check(listed() == all.filter { $0 != a.name }, "사용 중: 마운트된 볼륨은 목록에 없음 \(listed())")
+    holder.terminate()
+    _ = await wait(5) { !holder.isRunning }
+    let restored = await remountFromMenu(all)
+    check(restored, "사용 중 시험 뒤 복구 \(names())")
+}
+
+// 깨어난 뒤 재마운트가 도는 중에 "모두 언마운트"를 누른 상황
+// 디스크 이미지는 추출하면 분리되므로, 연결이 남는 디스크는 기억한 내용까지만 확인한다
+@MainActor
+func testEjectIsRemembered() async {
+    let all = names()
+    let images = attachedImages()
+    let x = targetVolumes().first { $0.name.hasSuffix("X") }!
+    delegate.unmounted = [:]
+    click("\(x.name) 추출")
+    let ejected = await wait(30) { attachedImages() == images - 1 && !delegate.unmounted.isEmpty }
+    check(ejected && Array(delegate.unmounted.keys) == [x.uuid!], "추출: 내려간 볼륨만 기억 \(delegate.unmounted.values.map(\.name))")
+    check(listed().isEmpty, "추출: 분리된 디스크는 목록에 없음 \(listed())")
+    await shell("hdiutil attach -nobrowse -mount optional \"$0\"", "\(work)/\(x.name).dmg")
+    let restored = await wait(30) { names() == all }
+    check(restored, "추출 시험 뒤 복구 \(names())")
+}
+
+@MainActor
+func testUnmountDuringRemount() async {
+    let all = names()
+    delegate.pending = Dictionary(uniqueKeysWithValues: targetVolumes().map { ($0.uuid!, $0.name) })
+    delegate.startRemount()
+    guard let frozen = await freezeChild() else { return check(false, "재마운트 중 언마운트: diskutil을 멈추지 못함") }
+    defer { kill(frozen, SIGCONT) }
+    let failures = await unmountByUser()
+    check(failures.isEmpty && names().isEmpty && delegate.pending.isEmpty, "재마운트 중 언마운트: 모두 내리고 pending에서 뺌 \(failures) \(names())")
+    kill(frozen, SIGCONT)
+    let exited = await wait(60) { kill(frozen, 0) != 0 }
+    try? await Task.sleep(nanoseconds: 5_000_000_000)
+    // 이미 실행 중이던 diskutil 하나는 되돌릴 수 없다
+    check(exited && names().count <= 1 && delegate.warnings.isEmpty, "재마운트 중 언마운트: 남은 재마운트는 하지 않음 \(names())")
+    let restored = await remountFromMenu(all)
+    check(restored, "재마운트 중 언마운트 뒤 복구 \(names())")
+}
+
 // 저장된 사용자 설정을 건드리지 않도록 이 프로세스에만 적용되는 값으로 시험한다
 @MainActor
 func testWaitSeconds() {
@@ -109,6 +279,10 @@ Task { @MainActor in
     testWaitSeconds()
     await testAsleepMounts()
     await testSlowRemount()
+    await testManualUnmount()
+    await testBusyManualUnmount()
+    await testUnmountDuringRemount()
+    await testEjectIsRemembered()
     print(failedCount == 0 ? "잠자기 시험 통과" : "잠자기 시험 실패 \(failedCount)건")
     exit(failedCount == 0 ? 0 : 1)
 }
