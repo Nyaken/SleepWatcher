@@ -4,7 +4,7 @@
 import Darwin.libproc
 
 // 접두어가 없으면 실제 외장 디스크를 내리게 되므로 여기서 죽는다
-_ = ProcessInfo.processInfo.environment["SLEEPWATCHER_TEST_PREFIX"]!
+let testPrefix = ProcessInfo.processInfo.environment["SLEEPWATCHER_TEST_PREFIX"]!
 let work = CommandLine.arguments[1]
 
 @MainActor
@@ -39,7 +39,7 @@ func testAsleepMounts() async {
     let all = targetVolumes()
     let allNames = all.map(\.name).sorted()
     let images = attachedImages()
-    // 잠들기 전에 내려 둔 볼륨은 pending에 들어가지 않는다
+    // 잠들기 전에 내려 둔 볼륨은 pending에 없지만 잠든 동안의 마운트는 막는다
     let outside = all.first { $0.name.hasSuffix("Q") }!
     let replugged = all.first { $0.name.hasSuffix("X") }!
     _ = await unmount([outside])
@@ -49,19 +49,75 @@ func testAsleepMounts() async {
     let unmounted = await wait(30) { names().isEmpty }
     check(unmounted && delegate.pending.count == 3, "잠자기: 테스트 볼륨 해제 \(names()), pending \(delegate.pending.count)")
 
-    for volume in all where volume.name != outside.name {
+    for volume in all {
         let mounted = await remount(uuid: volume.uuid!)
         check(!mounted && !names().contains(volume.name), "잠든 동안: \(volume.name) diskutil mount 거부")
     }
     await shell(replug, "\(work)/\(replugged.name).dmg")
     try? await Task.sleep(nanoseconds: 3_000_000_000)
     check(attachedImages() == images && !names().contains(replugged.name), "잠든 동안: 다시 연결된 디스크의 자동 마운트 거부")
-    let mounted = await remount(uuid: outside.uuid!)
-    check(mounted && names().contains(outside.name), "잠든 동안: pending에 없는 볼륨은 마운트 가능")
+    // 잠들 때 없던 디스크는 막지 않는다
+    let newName = (testPrefix as NSString).lastPathComponent + "N"
+    let newImage = "\(work)/\(newName).dmg"
+    await shell("hdiutil create -quiet -size 2m -fs HFS+ -volname \(newName) \"$0\" && hdiutil attach -nobrowse -mount optional \"$0\"", newImage)
+    let newMounted = await wait(30) { names() == [newName] }
+    check(newMounted, "잠든 동안: 잠들 때 없던 디스크는 마운트 가능 \(names())")
+    await shell("hdiutil detach \"$(\(findDevice))\"", newImage)
 
     power(messageSystemHasPoweredOn)
-    let back = await wait(30) { names() == allNames && delegate.pending.isEmpty }
-    check(back && delegate.warnings.isEmpty, "깨어남: 모두 다시 마운트 \(names()) \(delegate.warnings)")
+    let rest = allNames.filter { $0 != outside.name }
+    let back = await wait(30) { names() == rest && delegate.pending.isEmpty }
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    check(back && names() == rest && delegate.warnings.isEmpty,
+          "깨어남: 잠들기 전에 내려 둔 것만 빼고 다시 마운트 \(names()) \(delegate.warnings)")
+    let restored = await remountFromMenu(allNames)
+    check(restored, "깨어 있는 동안: 내려 둔 볼륨도 마운트 가능 \(names())")
+}
+
+// 아래에서 앱을 켜기 전에 모두 언마운트해 둔다
+@MainActor
+func testListedAtLaunch(_ all: [String]) async {
+    let shown = await wait(10) { listed() == all }
+    check(all.count == 4 && shown && names().isEmpty, "시작: 앱을 켜기 전에 언마운트된 볼륨이 모두 목록에 있음 \(listed())")
+    let restored = await remountFromMenu(all)
+    check(restored && listed().isEmpty, "시작: 메뉴에서 모두 다시 마운트 \(names())")
+}
+
+@MainActor
+func testSleepTwice() async {
+    let all = names()
+    power(messageSystemWillSleep)
+    _ = await wait(30) { names().isEmpty }
+    power(messageSystemWillSleep)
+    try? await Task.sleep(nanoseconds: 2_000_000_000)
+    check(names().isEmpty && delegate.pending.count == all.count, "연속 잠자기: pending 유지 \(delegate.pending.count)")
+    power(messageSystemHasPoweredOn)
+    let back = await wait(30) { names() == all && delegate.pending.isEmpty }
+    check(back && delegate.warnings.isEmpty, "연속 잠자기: 깨어나면 모두 다시 마운트 \(names()) \(delegate.warnings)")
+}
+
+@MainActor
+func testOutsideUnmount() async {
+    let all = names()
+    let images = attachedImages()
+    let x = all.first { $0.hasSuffix("X") }!
+    let rest = all.filter { $0 != x }
+    await shell("diskutil unmount \"$0\"", "/Volumes/\(x)")
+    let shown = await wait(30) { listed() == [x] }
+    check(shown && names() == rest, "밖에서 언마운트: diskutil로 내린 볼륨이 목록에 나옴 \(listed())")
+    power(messageSystemWillSleep)
+    let asleep = await wait(30) { names().isEmpty }
+    check(asleep && delegate.pending.count == rest.count, "밖에서 언마운트: pending에 없음 \(delegate.pending.count)")
+    await shell(replug, "\(work)/\(x).dmg")
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    check(attachedImages() == images && !names().contains(x), "밖에서 언마운트: 잠든 동안 다시 연결돼도 자동 마운트 거부")
+    power(messageSystemHasPoweredOn)
+    _ = await wait(30) { names() == rest && delegate.pending.isEmpty }
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    check(names() == rest && listed() == [x] && delegate.pending.isEmpty && delegate.warnings.isEmpty,
+          "밖에서 언마운트: 깨어나도 그대로 \(names()) \(listed()) \(delegate.warnings)")
+    let restored = await remountFromMenu(all)
+    check(restored, "밖에서 언마운트 시험 뒤 복구 \(names())")
 }
 
 // 이 프로세스가 방금 띄운 diskutil을 멈춰, 잠자기에 얼어붙은 재마운트를 만든다
@@ -227,23 +283,25 @@ func testBusyManualUnmount() async {
     check(restored, "사용 중 시험 뒤 복구 \(names())")
 }
 
-// 깨어난 뒤 재마운트가 도는 중에 "모두 언마운트"를 누른 상황
-// 디스크 이미지는 추출하면 분리되므로, 연결이 남는 디스크는 기억한 내용까지만 확인한다
 @MainActor
-func testEjectIsRemembered() async {
+func testEject() async {
     let all = names()
     let images = attachedImages()
-    let x = targetVolumes().first { $0.name.hasSuffix("X") }!
-    delegate.unmounted = [:]
+    let volumes = targetVolumes()
+    let x = volumes.first { $0.name.hasSuffix("X") }!
+    delegate.pending = Dictionary(uniqueKeysWithValues: volumes.map { ($0.uuid!, $0.name) })
+    let kept = Set(volumes.map { $0.uuid! }).subtracting([x.uuid!])
     click("\(x.name) 추출")
-    let ejected = await wait(30) { attachedImages() == images - 1 && !delegate.unmounted.isEmpty }
-    check(ejected && Array(delegate.unmounted.keys) == [x.uuid!], "추출: 내려간 볼륨만 기억 \(delegate.unmounted.values.map(\.name))")
+    let ejected = await wait(30) { attachedImages() == images - 1 && Set(delegate.pending.keys) == kept }
+    check(ejected, "추출: 내려간 볼륨만 pending에서 뺌 \(delegate.pending.values)")
     check(listed().isEmpty, "추출: 분리된 디스크는 목록에 없음 \(listed())")
+    delegate.pending = [:]
     await shell("hdiutil attach -nobrowse -mount optional \"$0\"", "\(work)/\(x.name).dmg")
     let restored = await wait(30) { names() == all }
     check(restored, "추출 시험 뒤 복구 \(names())")
 }
 
+// 깨어난 뒤 재마운트가 도는 중에 "모두 언마운트"를 누른 상황
 @MainActor
 func testUnmountDuringRemount() async {
     let all = names()
@@ -273,16 +331,26 @@ func testWaitSeconds() {
     check(waitChoices.allSatisfy { $0 < 30 }, "대기 시간: 모두 macOS 한도 30초 미만")
 }
 
+// 앱이 켜지기 전에 모두 내려 둔다. 승인 콜백이 아직 없어 main을 막아도 된다
+let initialNames = MainActor.assumeIsolated {
+    let all = names()
+    for volume in targetVolumes() { _ = output("/usr/sbin/diskutil", ["unmount", volume.url.path]) }
+    return all
+}
+
 Task { @MainActor in
     // applicationDidFinishLaunching이 끝나기를 기다린다
     _ = await wait(10) { delegate.statusItem != nil }
     testWaitSeconds()
+    await testListedAtLaunch(initialNames)
     await testAsleepMounts()
+    await testSleepTwice()
+    await testOutsideUnmount()
     await testSlowRemount()
     await testManualUnmount()
     await testBusyManualUnmount()
     await testUnmountDuringRemount()
-    await testEjectIsRemembered()
+    await testEject()
     print(failedCount == 0 ? "잠자기 시험 통과" : "잠자기 시험 실패 \(failedCount)건")
     exit(failedCount == 0 ? 0 : 1)
 }

@@ -24,11 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var rootPort: io_connect_t = 0
     var pending: [String: String] = [:]  // 볼륨 UUID -> 이름
-    var unmounted: [String: (name: String, disk: DADisk)] = [:]  // 메뉴에서 언마운트하거나 추출한 볼륨. 키는 volumeID
+    var attached: Set<String> = []  // 연결된 디스크의 BSD 이름
+    var heldUnmounted: Set<String> = []  // 잠들 때 이미 언마운트돼 있던 볼륨(volumeID). 잠든 동안 마운트를 막는다
     var warnings: [String] = [] { didSet { updateIcon() } }
     var remountTask: Task<Void, Never>?
     var asleep = false
-    var mountApproval: DASession?
+    var diskSession: DASession?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -38,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         updateIcon()
         registerForPower()
-        refuseMountsWhileAsleep()
+        watchDisks()
     }
 
     func registerForPower() {
@@ -58,29 +59,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // 다크 웨이크에서 다시 잡힌 디스크는 자동 마운트된 채 알림 없이 다시 잠들 수 있어, 잠든 동안에는 마운트를 거부한다
-    func refuseMountsWhileAsleep() {
+    func watchDisks() {
         guard let session = DASessionCreate(kCFAllocatorDefault) else {
-            warnings.append("잠든 동안의 자동 마운트를 막지 못합니다")
+            warnings.append("디스크를 감시하지 못해 잠든 동안의 마운트 차단과 다시 마운트를 쓸 수 없습니다")
             return
         }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        // 이미 연결된 디스크는 마운트되지 않은 것까지 등록 직후에 모두 알려 온다
+        DARegisterDiskAppearedCallback(session, nil, { disk, context in
+            guard let bsd = bsdName(disk) else { return }
+            MainActor.assumeIsolated {
+                _ = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().attached.insert(bsd)
+            }
+        }, context)
+        DARegisterDiskDisappearedCallback(session, nil, { disk, context in
+            guard let bsd = bsdName(disk) else { return }
+            MainActor.assumeIsolated {
+                _ = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue().attached.remove(bsd)
+            }
+        }, context)
         DARegisterDiskMountApprovalCallback(session, nil, { disk, context in
             guard let id = volumeID(disk) else { return nil }
             let refuse = MainActor.assumeIsolated {
                 let app = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue()
-                guard app.asleep else { return false }
-                // 다시 연결되면 BSD 이름이 바뀔 수 있다. 콜백의 disk는 분리해도 설명이 남으므로 새로 만든다
-                if let name = app.unmounted[id]?.name, let bsd = DADiskGetBSDName(disk),
-                   let fresh = DADiskCreateFromBSDName(kCFAllocatorDefault, app.mountApproval!, bsd) {
-                    app.unmounted[id] = (name, fresh)
-                }
-                return app.pending[id] != nil || app.unmounted[id] != nil
+                return app.asleep && (app.pending[id] != nil || app.heldUnmounted.contains(id))
             }
             guard refuse else { return nil }
             let status = DAReturn(truncatingIfNeeded: kDAReturnNotPermitted)
             return Unmanaged.passRetained(DADissenterCreate(kCFAllocatorDefault, status, nil))
-        }, Unmanaged.passUnretained(self).toOpaque())
+        }, context)
         DASessionSetDispatchQueue(session, .main)
-        mountApproval = session
+        diskSession = session
     }
 
     func handlePower(_ message: UInt32, _ id: Int) {
@@ -96,6 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 잠자기와 종료 공통. 늦어도 설정한 대기 시간 뒤에는 done을 정확히 한 번 부른다
     func unmountForPowerDown(_ done: @escaping () -> Void) {
         asleep = true
+        // 내리기 전의 상태를 적는다. 깨지 않고 WillSleep이 또 와도 앞의 것은 남긴다
+        heldUnmounted.formUnion(remountable().map(\.id))
         let remounting = remountTask
         remounting?.cancel()
         remountTask = nil
@@ -132,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func startRemount() {
         asleep = false
+        heldUnmounted = []
         remountTask?.cancel()
         remountTask = Task {
             for round in 0..<5 where !pending.isEmpty {
@@ -152,35 +164,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func disk(for volume: Volume) -> DADisk? {
-        mountApproval.flatMap { DADiskCreateFromVolumePath(kCFAllocatorDefault, $0, volume.url as CFURL) }
-    }
-
-    // 해제한 뒤에는 경로로 disk를 만들 수 없어 먼저 만들어 둔다
-    func identify(_ volumes: [Volume]) -> [(id: String, volume: Volume, disk: DADisk)] {
-        volumes.compactMap { volume in
-            disk(for: volume).flatMap { disk in volumeID(disk).map { (id: $0, volume: volume, disk: disk) } }
-        }
-    }
-
     // 장치는 연결된 채로 두고 내린다. 사용자가 고른 것이라 깨어나도 다시 마운트하지 않는다
     func unmountByUser(_ done: @escaping ([String]) -> Void) {
         let volumes = targetVolumes()
-        let targets = identify(volumes)
         unmountAll(volumes, timeout: TimeInterval(waitSeconds())) { failures in
-            for target in targets {
-                self.unmounted[target.id] = (target.volume.name, target.disk)
-                self.pending[target.id] = nil
-            }
+            self.dropPending(volumes)
             done(failures)
         }
     }
 
-    // 장치가 연결되어 있고 같은 볼륨이며 지금 마운트되지 않은 것
-    func remountable(_ mounted: [Volume]) -> [(id: String, name: String)] {
-        let mountedIDs = Set(mounted.compactMap { disk(for: $0).flatMap(volumeID) })
-        return unmounted.filter { !mountedIDs.contains($0.key) && volumeID($0.value.disk) == $0.key }
-            .map { (id: $0.key, name: $0.value.name) }
+    func dropPending(_ volumes: [Volume]) {
+        for uuid in volumes.compactMap(\.uuid) { pending[uuid] = nil }
+    }
+
+    // 연결돼 있지만 마운트되지 않은 외장 볼륨. 마운트 상태는 알림 없이 바뀌므로 매번 새로 읽는다
+    func remountable() -> [(id: String, name: String)] {
+        guard let diskSession else { return [] }
+        return attached
+            .compactMap { DADiskCreateFromBSDName(kCFAllocatorDefault, diskSession, $0).flatMap(remountableVolume) }
             .sorted { $0.name < $1.name }
     }
 
@@ -217,13 +218,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !warnings.isEmpty { menu.addItem(.separator()) }
 
         let volumes = targetVolumes()
-        let detached = remountable(volumes)
+        let detached = remountable()
         if volumes.isEmpty && detached.isEmpty { add("연결된 외장 디스크 없음", nil) }
         for volume in volumes { add("\(volume.name) 추출", #selector(ejectOne)).representedObject = volume }
         add("모두 추출", volumes.isEmpty ? nil : #selector(ejectEverything))
         add("모두 언마운트", volumes.isEmpty ? nil : #selector(unmountEverything))
         menu.addItem(.separator())
-        for entry in detached { add("\(entry.name) 다시 마운트", #selector(remountOne)).representedObject = entry.id }
+        for entry in detached { add("\(entry.name) 다시 마운트", #selector(remountOne)).representedObject = entry }
         if !detached.isEmpty { menu.addItem(.separator()) }
         let waitMenu = NSMenu()
         for seconds in waitChoices {
@@ -244,14 +245,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func ejectEverything() { ejectAndReport(targetVolumes()) }
 
     func ejectAndReport(_ volumes: [Volume]) {
-        // 추출해도 연결이 남는 디스크가 있다. 같은 디스크의 다른 볼륨도 함께 내려가므로 전부 기억해 둔다
-        let targets = identify(targetVolumes())
+        let mounted = targetVolumes()  // 같은 디스크의 다른 볼륨도 함께 내려간다
         Task {
             let failures = await eject(volumes)
-            for target in targets where !isMountPoint(target.volume.url.path) {
-                unmounted[target.id] = (target.volume.name, target.disk)
-                pending[target.id] = nil
-            }
+            dropPending(mounted.filter { !isMountPoint($0.url.path) })
             if !failures.isEmpty { showAlert("추출하지 못했습니다", failures.joined(separator: "\n")) }
         }
     }
@@ -263,10 +260,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func remountOne(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String, let name = unmounted[id]?.name else { return }
+        guard let entry = item.representedObject as? (id: String, name: String) else { return }
         Task {
             // diskutil은 UUID와 BSD 이름을 모두 받는다
-            if !(await remount(uuid: id)) { showAlert("다시 마운트하지 못했습니다", "\(name): 잠겨 있거나 손상된 디스크일 수 있습니다") }
+            if !(await remount(uuid: entry.id)) { showAlert("다시 마운트하지 못했습니다", "\(entry.name): 잠겨 있거나 손상된 디스크일 수 있습니다") }
         }
     }
 

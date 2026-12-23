@@ -1,6 +1,7 @@
 import Foundation
 import DiskArbitration
 import Darwin.libproc
+import IOKit
 
 struct Volume {
     let url: URL
@@ -15,6 +16,23 @@ func isTarget(path: String, isInternal: Bool?, testPrefix: String?) -> Bool {
     }
     // nil(디스크 이미지 등)은 대상이 아니다
     return isInternal == false && path.hasPrefix("/Volumes/")
+}
+
+// 시스템이 쓰는 파티션. 차례로 EFI, Apple_Boot, Windows 복구
+let systemContents: Set<String> = [
+    "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+    "426F6F74-0000-11AA-AA11-00306543ECAC",
+    "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC",
+]
+let systemRoles: Set<String> = ["Preboot", "Recovery", "VM", "Update"]  // APFS 볼륨 역할
+
+// 연결돼 있지만 마운트되지 않아 "다시 마운트"에 올릴 볼륨인지
+func isRemountable(name: String?, isInternal: Bool?, isMountable: Bool?, path: String?,
+                   content: String?, roles: [String], testPrefix: String?) -> Bool {
+    guard let name, !name.isEmpty, isMountable == true, path == nil,
+          !systemContents.contains(content ?? ""), systemRoles.isDisjoint(with: roles) else { return false }
+    // 마운트됐을 때의 경로로 isTarget과 같은 규칙을 적용한다. 시험 중에는 접두어만 본다
+    return isTarget(path: "/Volumes/\(name)", isInternal: isInternal, testPrefix: testPrefix)
 }
 
 // FileManager의 목록에는 방금 해제한 볼륨이 몇 ms 동안 남을 수 있어 커널에 직접 묻는다
@@ -40,7 +58,27 @@ func targetVolumes() -> [Volume] {
 func volumeID(_ disk: DADisk) -> String? {
     guard let description = DADiskCopyDescription(disk) as? [CFString: Any] else { return nil }
     if let uuid = description[kDADiskDescriptionVolumeUUIDKey] { return CFUUIDCreateString(nil, (uuid as! CFUUID)) as String }
-    return DADiskGetBSDName(disk).map { String(cString: $0) }
+    return bsdName(disk)
+}
+
+func bsdName(_ disk: DADisk) -> String? { DADiskGetBSDName(disk).map { String(cString: $0) } }
+
+// disk는 방금 만든 것이어야 한다. 콜백이 넘긴 DADisk는 설명이 그때 값으로 남는다
+func remountableVolume(_ disk: DADisk) -> (id: String, name: String)? {
+    guard let description = DADiskCopyDescription(disk) as? [CFString: Any] else { return nil }
+    let media = DADiskCopyIOMedia(disk)
+    defer { IOObjectRelease(media) }
+    let roles = IORegistryEntryCreateCFProperty(media, "Role" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String]
+    let name = description[kDADiskDescriptionVolumeNameKey] as? String
+    guard isRemountable(name: name,
+                        isInternal: description[kDADiskDescriptionDeviceInternalKey] as? Bool,
+                        isMountable: description[kDADiskDescriptionVolumeMountableKey] as? Bool,
+                        path: (description[kDADiskDescriptionVolumePathKey] as? URL)?.path,
+                        content: description[kDADiskDescriptionMediaContentKey] as? String,
+                        roles: roles ?? [],
+                        testPrefix: ProcessInfo.processInfo.environment["SLEEPWATCHER_TEST_PREFIX"]),
+          let name, let id = volumeID(disk) else { return nil }
+    return (id, name)
 }
 
 func failureMessage(_ name: String, _ error: Error) -> String {

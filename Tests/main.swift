@@ -26,6 +26,29 @@ func testFilter() {
 }
 
 @MainActor
+func testRemountableFilter() {
+    func listed(name: String? = "A", isInternal: Bool? = false, isMountable: Bool? = true, path: String? = nil,
+                content: String? = "Windows_NTFS", roles: [String] = [], testPrefix: String? = nil) -> Bool {
+        isRemountable(name: name, isInternal: isInternal, isMountable: isMountable, path: path,
+                      content: content, roles: roles, testPrefix: testPrefix)
+    }
+    check(listed(), "다시 마운트 판정: 언마운트된 외장 볼륨은 대상")
+    check(!listed(isInternal: true) && !listed(isInternal: nil), "다시 마운트 판정: 내장 디스크와 nil 제외")
+    check(!listed(path: "/Volumes/A"), "다시 마운트 판정: 마운트된 볼륨 제외")
+    check(!listed(name: nil) && !listed(name: ""), "다시 마운트 판정: 이름 없는 볼륨 제외")
+    check(!listed(isMountable: false) && !listed(isMountable: nil), "다시 마운트 판정: 마운트할 수 없는 볼륨 제외")
+    check(!listed(content: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"), "다시 마운트 판정: EFI 제외")
+    check(!listed(content: "426F6F74-0000-11AA-AA11-00306543ECAC") && !listed(content: "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"),
+          "다시 마운트 판정: Apple_Boot와 Windows 복구 제외")
+    check(["Preboot", "Recovery", "VM", "Update"].allSatisfy { !listed(roles: [$0]) }, "다시 마운트 판정: 시스템 역할의 APFS 볼륨 제외")
+    check(["Backup", "Data", "System"].allSatisfy { listed(roles: [$0]) }, "다시 마운트 판정: Backup, Data, System 역할은 대상")
+    check(listed(name: "SW1A", isInternal: nil, testPrefix: "/Volumes/SW1") && listed(name: "SW1A", isInternal: true, testPrefix: "/Volumes/SW1"),
+          "다시 마운트 판정: 시험 중에는 내장 여부와 무관하게 접두어 볼륨")
+    check(!listed(name: "Samsung_T5", testPrefix: "/Volumes/SW1"), "다시 마운트 판정: 시험 중 접두어 밖의 외장 디스크 제외")
+    check(!listed(testPrefix: "") && !listed(testPrefix: "/Volumes/"), "다시 마운트 판정: 빈 접두어는 아무것도 대상 아님")
+}
+
+@MainActor
 func testTimeout() async {
     var calls = 0
     _ = once(timeout: 0.2) { calls += 1 }
@@ -139,6 +162,7 @@ func testEject() async {
 
 Task { @MainActor in
     testFilter()
+    testRemountableFilter()
     await testTimeout()
     await testUnmountAndRemount()
     await testBusy()
